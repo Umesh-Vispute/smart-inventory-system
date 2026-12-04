@@ -1,6 +1,6 @@
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import jwt
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
@@ -27,7 +27,6 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 REFRESH_COOKIE_NAME = "smartstock_refresh_token"
 LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10
-LOGIN_IP_RATE_LIMIT_MAX_ATTEMPTS = 25
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = 300
 LOGIN_RATE_LIMIT_MAX_KEYS = 2000
 
@@ -128,9 +127,7 @@ def login(
     normalized_email = payload.email.strip().lower()
     client_ip = get_client_ip(request) or "unknown"
     ip_key = f"ip:{client_ip}"
-    account_key = f"acct:{client_ip}:{normalized_email}"
-    _check_rate_bucket(ip_key, LOGIN_IP_RATE_LIMIT_MAX_ATTEMPTS)
-    _check_rate_bucket(account_key, LOGIN_RATE_LIMIT_MAX_ATTEMPTS)
+    _check_rate_bucket(ip_key, LOGIN_RATE_LIMIT_MAX_ATTEMPTS)
 
     user = db.scalar(
         select(User)
@@ -140,9 +137,6 @@ def login(
 
     if user is None or not verify_password(payload.password, user.password_hash):
         _record_rate_bucket(ip_key)
-        # Only track per-account buckets for existing users so nonexistent-email sprays cannot fill capacity.
-        if user is not None:
-            _record_rate_bucket(account_key)
         record_audit(
             db,
             actor_id=user.id if user else None,
@@ -164,7 +158,7 @@ def login(
             detail="Account is deactivated. Contact your administrator.",
         )
 
-    _failed_login_attempts.pop(account_key, None)
+    _failed_login_attempts.pop(ip_key, None)
     user.last_login_at = datetime.now(timezone.utc)
     record_audit(
         db,
@@ -225,7 +219,12 @@ def refresh(
         )
 
     now_utc = datetime.now(timezone.utc)
-    expires_at = datetime.fromtimestamp(float(payload.get("exp", time.time() + 60)), tz=timezone.utc)
+    expires_at = datetime.fromtimestamp(float(payload.get("exp", 0)), tz=timezone.utc)
+    if expires_at <= now_utc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has expired",
+        )
 
     # Atomically consume the refresh token jti in PostgreSQL (persists across restarts and workers).
     inserted = db.execute(
@@ -239,7 +238,8 @@ def refresh(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token has already been used",
         )
-    db.execute(delete(RevokedRefreshToken).where(RevokedRefreshToken.expires_at <= now_utc))
+    cleanup_cutoff = now_utc - timedelta(seconds=60)
+    db.execute(delete(RevokedRefreshToken).where(RevokedRefreshToken.expires_at < cleanup_cutoff))
 
     role_name = user.role.name
     token_version = user.token_version
