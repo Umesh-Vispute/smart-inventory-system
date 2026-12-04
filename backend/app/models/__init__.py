@@ -1,5 +1,5 @@
 from app.models.catalog import Category, Product
-from app.models.identity import Role, User
+from app.models.identity import RevokedRefreshToken, Role, User
 from app.models.inventory import AuditLog, InventoryBalance, StockAdjustment, StockMovement
 from app.models.parties import Customer, Supplier
 from app.models.transactions import Purchase, PurchaseItem, Sale, SaleItem
@@ -12,6 +12,7 @@ __all__ = [
     "Product",
     "Purchase",
     "PurchaseItem",
+    "RevokedRefreshToken",
     "Role",
     "Sale",
     "SaleItem",
