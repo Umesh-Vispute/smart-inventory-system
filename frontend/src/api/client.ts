@@ -33,7 +33,21 @@ async function parseError(response: Response): Promise<string> {
   return `Request failed (${response.status})`;
 }
 
-async function tryRefreshToken(): Promise<boolean> {
+function getTokenSubject(token: string | null): string | null {
+  if (!token) return null;
+  try {
+    const parts = token.split(".");
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const payload = JSON.parse(atob(padded)) as { sub?: unknown };
+    return typeof payload.sub === "string" ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+async function tryRefreshToken(expectedUserId: string | null): Promise<boolean> {
   const res = await fetch(`${API_BASE}/auth/refresh`, {
     method: "POST",
     credentials: "include",
@@ -44,6 +58,11 @@ async function tryRefreshToken(): Promise<boolean> {
     return false;
   }
   const data = (await res.json()) as TokenResponse;
+  if (expectedUserId && data.user.id !== expectedUserId) {
+    // Another tab signed into a different account; refuse to replay the stale tab's request.
+    accessToken = null;
+    return false;
+  }
   accessToken = data.access_token;
   return true;
 }
@@ -74,7 +93,7 @@ export async function apiRequest<T>(
     path !== "/auth/login" &&
     path !== "/auth/refresh"
   ) {
-    const refreshed = await tryRefreshToken();
+    const refreshed = await tryRefreshToken(getTokenSubject(accessToken));
     if (refreshed) {
       return apiRequest<T>(path, options, false);
     }
