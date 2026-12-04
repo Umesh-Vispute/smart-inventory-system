@@ -25,6 +25,7 @@ Commercial-grade, full-stack Inventory Management System built with **React**, *
    python3 -m venv .venv && source .venv/bin/activate
    pip install -e ".[dev]"
    alembic upgrade head
+   python -m app.seeds.bootstrap
    uvicorn app.main:app --reload --port 8000
    ```
 4. Run frontend dev server:
