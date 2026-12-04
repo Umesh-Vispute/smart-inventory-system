@@ -10,7 +10,7 @@ export function LoginPage() {
   const location = useLocation();
   const from = (location.state as { from?: { pathname: string } } | null)?.from?.pathname || "/";
 
-  const [email, setEmail] = useState("admin@smartstock.app");
+  const [email, setEmail] = useState(import.meta.env.DEV ? "admin@smartstock.app" : "");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -105,12 +105,14 @@ export function LoginPage() {
           </button>
         </form>
 
-        <div className="mt-6 rounded-lg bg-slate-50 p-3 text-xs text-slate-600 border border-slate-200">
-          <div className="font-medium text-slate-700">Local Demo Admin</div>
-          <div className="mt-1 font-mono text-[11px]">
-            admin@smartstock.app / Admin@12345
+        {import.meta.env.DEV && (
+          <div className="mt-6 rounded-lg bg-slate-50 p-3 text-xs text-slate-600 border border-slate-200">
+            <div className="font-medium text-slate-700">Local Dev Admin</div>
+            <div className="mt-1 font-mono text-[11px]">
+              admin@smartstock.app / Admin@12345
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

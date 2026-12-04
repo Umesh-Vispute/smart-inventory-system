@@ -68,7 +68,12 @@ export async function apiRequest<T>(
     headers,
   });
 
-  if (response.status === 401 && retryOnAuth && !path.startsWith("/auth/")) {
+  if (
+    response.status === 401 &&
+    retryOnAuth &&
+    path !== "/auth/login" &&
+    path !== "/auth/refresh"
+  ) {
     const refreshed = await tryRefreshToken();
     if (refreshed) {
       return apiRequest<T>(path, options, false);
