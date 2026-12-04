@@ -25,7 +25,7 @@ def seed_roles_and_admin(db: Session) -> None:
             db.flush()
         roles_by_name[role_name] = role
 
-    admin_email = os.getenv("BOOTSTRAP_ADMIN_EMAIL", "admin@smartstock.local").strip().lower()
+    admin_email = os.getenv("BOOTSTRAP_ADMIN_EMAIL", "admin@smartstock.app").strip().lower()
     admin_password = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "Admin@12345")
     admin_name = os.getenv("BOOTSTRAP_ADMIN_NAME", "System Administrator")
 

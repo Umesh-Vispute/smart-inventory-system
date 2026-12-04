@@ -1,0 +1,216 @@
+import uuid
+from datetime import datetime, timezone
+
+import jwt
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, joinedload
+
+from app.core.config import get_settings
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.core.security import (
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    hash_password,
+    verify_password,
+)
+from app.models.identity import User
+from app.schemas.auth import LoginRequest, ProfileUpdateRequest, TokenResponse, UserRead
+from app.services.audit import record_audit
+
+router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+REFRESH_COOKIE_NAME = "smartstock_refresh_token"
+
+
+def _to_user_read(user: User) -> UserRead:
+    return UserRead(
+        id=user.id,
+        full_name=user.full_name,
+        email=user.email,
+        role=user.role.name,
+        is_active=user.is_active,
+        last_login_at=user.last_login_at,
+        created_at=user.created_at,
+    )
+
+
+def _set_refresh_cookie(response: Response, refresh_token: str) -> None:
+    settings = get_settings()
+    response.set_cookie(
+        key=REFRESH_COOKIE_NAME,
+        value=refresh_token,
+        httponly=True,
+        secure=settings.app_env == "production",
+        samesite="lax",
+        max_age=settings.refresh_token_expire_days * 24 * 60 * 60,
+        path=f"{settings.api_v1_prefix}/auth",
+    )
+
+
+@router.post("/login", response_model=TokenResponse)
+def login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> TokenResponse:
+    normalized_email = payload.email.strip().lower()
+    user = db.scalar(
+        select(User)
+        .options(joinedload(User.role))
+        .where(func.lower(User.email) == normalized_email)
+    )
+
+    if user is None or not verify_password(payload.password, user.password_hash):
+        record_audit(
+            db,
+            actor_id=user.id if user else None,
+            action="LOGIN_FAILED",
+            entity_type="USER",
+            entity_id=user.id if user else None,
+            metadata={"email": normalized_email},
+            request=request,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account is deactivated. Contact your administrator.",
+        )
+
+    user.last_login_at = datetime.now(timezone.utc)
+    record_audit(
+        db,
+        actor_id=user.id,
+        action="LOGIN_SUCCESS",
+        entity_type="USER",
+        entity_id=user.id,
+        request=request,
+    )
+    db.commit()
+    db.refresh(user)
+
+    access_token = create_access_token(str(user.id), user.role.name)
+    refresh_token = create_refresh_token(str(user.id))
+    _set_refresh_cookie(response, refresh_token)
+
+    return TokenResponse(access_token=access_token, user=_to_user_read(user))
+
+
+@router.post("/refresh", response_model=TokenResponse)
+def refresh(
+    response: Response,
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
+    db: Session = Depends(get_db),
+) -> TokenResponse:
+    if not refresh_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing refresh token",
+        )
+
+    try:
+        payload = decode_token(refresh_token)
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        ) from exc
+
+    if payload.get("type") != "refresh" or not payload.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token",
+        )
+
+    try:
+        user_id = uuid.UUID(str(payload["sub"]))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
+
+    user = db.scalar(select(User).options(joinedload(User.role)).where(User.id == user_id))
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account is inactive or unavailable",
+        )
+
+    new_access = create_access_token(str(user.id), user.role.name)
+    new_refresh = create_refresh_token(str(user.id))
+    _set_refresh_cookie(response, new_refresh)
+    return TokenResponse(access_token=new_access, user=_to_user_read(user))
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+def logout(
+    request: Request,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    settings = get_settings()
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        path=f"{settings.api_v1_prefix}/auth",
+    )
+    record_audit(
+        db,
+        actor_id=current_user.id,
+        action="LOGOUT",
+        entity_type="USER",
+        entity_id=current_user.id,
+        request=request,
+    )
+    db.commit()
+
+
+@router.get("/me", response_model=UserRead)
+def get_me(current_user: User = Depends(get_current_user)) -> UserRead:
+    return _to_user_read(current_user)
+
+
+@router.patch("/me", response_model=UserRead)
+def update_me(
+    payload: ProfileUpdateRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserRead:
+    changed_fields: list[str] = []
+    if payload.full_name is not None:
+        current_user.full_name = payload.full_name.strip()
+        changed_fields.append("full_name")
+
+    if payload.new_password is not None:
+        if not payload.current_password or not verify_password(
+            payload.current_password, current_user.password_hash
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Current password is incorrect",
+            )
+        current_user.password_hash = hash_password(payload.new_password)
+        changed_fields.append("password")
+
+    if changed_fields:
+        record_audit(
+            db,
+            actor_id=current_user.id,
+            action="PROFILE_UPDATED",
+            entity_type="USER",
+            entity_id=current_user.id,
+            metadata={"fields": changed_fields},
+            request=request,
+        )
+        db.commit()
+        db.refresh(current_user)
+
+    return _to_user_read(current_user)
