@@ -1,6 +1,5 @@
 import time
 import uuid
-from collections import defaultdict
 from datetime import datetime, timezone
 
 import jwt
@@ -28,17 +27,38 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 REFRESH_COOKIE_NAME = "smartstock_refresh_token"
 LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = 300
-_failed_login_attempts: dict[str, list[float]] = defaultdict(list)
+LOGIN_RATE_LIMIT_MAX_KEYS = 2000
+ROTATED_JTI_MAX_ENTRIES = 10000
+
+_failed_login_attempts: dict[str, list[float]] = {}
+_rotated_refresh_jtis: dict[str, float] = {}
 
 
 def reset_login_rate_limiter() -> None:
     _failed_login_attempts.clear()
+    _rotated_refresh_jtis.clear()
+
+
+def _prune_rate_limiter(now: float) -> None:
+    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    expired = [k for k, ts_list in _failed_login_attempts.items() if not ts_list or ts_list[-1] <= cutoff]
+    for k in expired:
+        _failed_login_attempts.pop(k, None)
+    while len(_failed_login_attempts) >= LOGIN_RATE_LIMIT_MAX_KEYS:
+        oldest_key = next(iter(_failed_login_attempts))
+        _failed_login_attempts.pop(oldest_key, None)
 
 
 def _check_login_rate_limit(key: str) -> None:
     now = time.monotonic()
     cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
-    recent = [ts for ts in _failed_login_attempts[key] if ts > cutoff]
+    attempts = _failed_login_attempts.get(key)
+    if not attempts:
+        return
+    recent = [ts for ts in attempts if ts > cutoff]
+    if not recent:
+        _failed_login_attempts.pop(key, None)
+        return
     _failed_login_attempts[key] = recent
     if len(recent) >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
         raise HTTPException(
@@ -48,7 +68,26 @@ def _check_login_rate_limit(key: str) -> None:
 
 
 def _record_failed_login(key: str) -> None:
-    _failed_login_attempts[key].append(time.monotonic())
+    now = time.monotonic()
+    if len(_failed_login_attempts) >= LOGIN_RATE_LIMIT_MAX_KEYS and key not in _failed_login_attempts:
+        _prune_rate_limiter(now)
+    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    recent = [ts for ts in _failed_login_attempts.get(key, []) if ts > cutoff]
+    recent.append(now)
+    _failed_login_attempts[key] = recent
+
+
+def _consume_refresh_jti(jti: str, exp: float) -> bool:
+    """Return True if jti is fresh and newly consumed; False if already rotated."""
+    now = time.time()
+    if len(_rotated_refresh_jtis) >= ROTATED_JTI_MAX_ENTRIES:
+        expired = [k for k, v in _rotated_refresh_jtis.items() if v <= now]
+        for k in expired:
+            _rotated_refresh_jtis.pop(k, None)
+    if jti in _rotated_refresh_jtis:
+        return False
+    _rotated_refresh_jtis[jti] = exp
+    return True
 
 
 def _to_user_read(user: User) -> UserRead:
@@ -157,7 +196,8 @@ def refresh(
             detail="Invalid or expired refresh token",
         ) from exc
 
-    if payload.get("type") != "refresh" or not payload.get("sub"):
+    jti = payload.get("jti")
+    if payload.get("type") != "refresh" or not payload.get("sub") or not jti:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid refresh token",
@@ -168,21 +208,33 @@ def refresh(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
 
-    user = db.scalar(select(User).options(joinedload(User.role)).where(User.id == user_id))
+    # Lock the user row so concurrent logout or password reset cannot race with refresh validation.
+    user = db.scalar(
+        select(User).where(User.id == user_id).with_for_update()
+    )
     if user is None or not user.is_active or payload.get("tv") != user.token_version:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session has been revoked or account is inactive",
         )
 
-    user.token_version += 1
-    db.commit()
-    db.refresh(user)
+    exp = float(payload.get("exp", time.time() + 60))
+    if not _consume_refresh_jti(str(jti), exp):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has already been used",
+        )
 
-    new_access = create_access_token(str(user.id), user.role.name, user.token_version)
-    new_refresh = create_refresh_token(str(user.id), user.token_version)
+    # Load role cleanly while holding the lock, then release via commit.
+    role_name = user.role.name
+    token_version = user.token_version
+    user_read = _to_user_read(user)
+    db.commit()
+
+    new_access = create_access_token(str(user_id), role_name, token_version)
+    new_refresh = create_refresh_token(str(user_id), token_version)
     _set_refresh_cookie(response, new_refresh)
-    return TokenResponse(access_token=new_access, user=_to_user_read(user))
+    return TokenResponse(access_token=new_access, user=user_read)
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -199,7 +251,8 @@ def logout(
         path=f"{settings.api_v1_prefix}/auth",
     )
 
-    # Resolve user from either access token or refresh cookie so logout works even if access token expired.
+    # Resolve user from a non-revoked access token or refresh cookie so logout works after access expiry
+    # without letting already-revoked tokens terminate newer sessions.
     actor: User | None = None
     for raw_token in (credentials.credentials if credentials else None, refresh_token):
         if not raw_token:
@@ -207,11 +260,12 @@ def logout(
         try:
             payload = decode_token(raw_token)
             uid = uuid.UUID(str(payload.get("sub")))
-            actor = db.get(User, uid)
-            if actor is not None:
-                break
         except (jwt.PyJWTError, ValueError):
             continue
+        candidate = db.scalar(select(User).where(User.id == uid).with_for_update())
+        if candidate is not None and payload.get("tv") == candidate.token_version:
+            actor = candidate
+            break
 
     if actor is not None:
         actor.token_version += 1

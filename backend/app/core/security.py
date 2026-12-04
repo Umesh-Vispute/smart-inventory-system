@@ -1,3 +1,4 @@
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -56,7 +57,7 @@ def create_refresh_token(user_id: str, token_version: int = 0) -> str:
         subject=user_id,
         token_type="refresh",
         expires_delta=timedelta(days=settings.refresh_token_expire_days),
-        extra_claims={"tv": token_version},
+        extra_claims={"tv": token_version, "jti": uuid.uuid4().hex},
     )
 
 

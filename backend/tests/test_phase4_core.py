@@ -46,12 +46,14 @@ def test_auth_login_refresh_profile_and_logout(client: TestClient, db_session: S
     assert me.status_code == 200
     assert me.json()["email"] == "admin@smartstock.app"
 
-    # /auth/refresh rotates token using cookie and revokes the old refresh token
+    # /auth/refresh rotates token using cookie, rejects old refresh token, and keeps other sessions alive
     old_refresh_cookie = client.cookies.get(REFRESH_COOKIE_NAME)
     assert old_refresh_cookie
     refreshed = client.post("/api/v1/auth/refresh")
     assert refreshed.status_code == 200
     assert refreshed.json()["access_token"]
+    # Existing access token from another tab/device still works after refresh
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
     headers = {"Authorization": f"Bearer {refreshed.json()['access_token']}"}
 
     # Reusing the previous refresh token is rejected
@@ -86,6 +88,16 @@ def test_auth_login_refresh_profile_and_logout(client: TestClient, db_session: S
         ).status_code
         == 401
     )
+
+    # Re-login with new password; calling logout with the revoked pre-logout token must NOT kill the new session
+    relogin = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@smartstock.app", "password": "NewPassword@2026"},
+    )
+    assert relogin.status_code == 200
+    fresh_headers = {"Authorization": f"Bearer {relogin.json()['access_token']}"}
+    client.post("/api/v1/auth/logout", headers=headers, cookies={REFRESH_COOKIE_NAME: pre_logout_cookie})
+    assert client.get("/api/v1/auth/me", headers=fresh_headers).status_code == 200
 
     # Audit logs recorded
     audit_count = db_session.scalar(select(func.count(AuditLog.id))) or 0
