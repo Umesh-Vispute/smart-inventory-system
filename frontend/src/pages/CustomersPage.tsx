@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit2, Eye, Plus, Search, Users } from "lucide-react";
 import { ApiError, apiGet, apiPatch, apiPost } from "../api/client";
 import { Modal } from "../components/Modal";
+import { Pagination } from "../components/Pagination";
 import { useAuth } from "../context/AuthContext";
 import type { Customer, CustomerDetail, PaginatedResponse } from "../types/api";
 
@@ -27,17 +28,18 @@ export function CustomersPage() {
   const queryClient = useQueryClient();
 
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Customer | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [form, setForm] = useState<CustomerForm>(EMPTY_CUSTOMER);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const params = new URLSearchParams({ page: "1", page_size: "50" });
+  const params = new URLSearchParams({ page: String(page), page_size: "50" });
   if (search.trim()) params.set("search", search.trim());
 
   const { data, isLoading } = useQuery({
-    queryKey: ["customers", search],
+    queryKey: ["customers", search, page],
     queryFn: () => apiGet<PaginatedResponse<Customer>>(`/customers?${params.toString()}`),
   });
 
@@ -97,7 +99,10 @@ export function CustomersPage() {
         <input
           type="text"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPage(1);
+          }}
           placeholder="Search customers..."
           className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm focus:border-indigo-500 focus:outline-none"
         />
@@ -174,6 +179,12 @@ export function CustomersPage() {
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={page}
+          pageSize={data?.page_size ?? 50}
+          total={data?.total ?? 0}
+          onPageChange={setPage}
+        />
       </div>
 
       <Modal

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit2, Package, Plus, Search } from "lucide-react";
 import { ApiError, apiGet, apiPatch, apiPost } from "../api/client";
 import { Modal } from "../components/Modal";
+import { Pagination } from "../components/Pagination";
 import { useAuth } from "../context/AuthContext";
 import type { Category, PaginatedResponse, Product } from "../types/api";
 
@@ -37,6 +38,7 @@ export function ProductsPage() {
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "inactive">("all");
+  const [page, setPage] = useState(1);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
   const [form, setForm] = useState<ProductFormState>(EMPTY_FORM);
@@ -47,14 +49,14 @@ export function ProductsPage() {
     queryFn: () => apiGet<Category[]>("/categories"),
   });
 
-  const params = new URLSearchParams({ page: "1", page_size: "50" });
+  const params = new URLSearchParams({ page: String(page), page_size: "50" });
   if (search.trim()) params.set("search", search.trim());
   if (categoryFilter) params.set("category_id", categoryFilter);
   if (statusFilter === "active") params.set("is_active", "true");
   if (statusFilter === "inactive") params.set("is_active", "false");
 
   const { data, isLoading, isError } = useQuery({
-    queryKey: ["products", search, categoryFilter, statusFilter],
+    queryKey: ["products", search, categoryFilter, statusFilter, page],
     queryFn: () => apiGet<PaginatedResponse<Product>>(`/products?${params.toString()}`),
   });
 
@@ -152,14 +154,20 @@ export function ProductsPage() {
           <input
             type="text"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
             placeholder="Search by name, SKU, or barcode..."
             className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm focus:border-indigo-500 focus:outline-none"
           />
         </div>
         <select
           value={categoryFilter}
-          onChange={(e) => setCategoryFilter(e.target.value)}
+          onChange={(e) => {
+            setCategoryFilter(e.target.value);
+            setPage(1);
+          }}
           className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
         >
           <option value="">All categories</option>
@@ -171,7 +179,10 @@ export function ProductsPage() {
         </select>
         <select
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as "all" | "active" | "inactive")}
+          onChange={(e) => {
+            setStatusFilter(e.target.value as "all" | "active" | "inactive");
+            setPage(1);
+          }}
           className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
         >
           <option value="all">All statuses</option>
@@ -280,6 +291,12 @@ export function ProductsPage() {
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={page}
+          pageSize={data?.page_size ?? 50}
+          total={data?.total ?? 0}
+          onPageChange={setPage}
+        />
       </div>
 
       <Modal
