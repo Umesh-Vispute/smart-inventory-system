@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smart-inventory-backend"
+version = "0.1.0"
+description = "Smart Inventory Management System REST API"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.6,<0.116.0",
+    "uvicorn[standard]>=0.32.0,<0.35.0",
+    "sqlalchemy>=2.0.35,<2.1.0",
+    "alembic>=1.14.0,<1.16.0",
+    "psycopg[binary]>=3.2.0,<3.3.0",
+    "pydantic>=2.9.0,<2.11.0",
+    "pydantic-settings>=2.6.0,<2.8.0",
+    "email-validator>=2.2.0,<2.3.0",
+    "argon2-cffi>=23.1.0,<24.0",
+    "pyjwt>=2.9.0,<2.11.0",
+    "python-multipart>=0.0.12,<0.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<9.0",
+    "httpx>=0.27.0,<1.0",
+    "ruff>=0.7.0,<1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
