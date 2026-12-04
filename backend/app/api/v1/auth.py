@@ -158,7 +158,6 @@ def login(
             detail="Account is deactivated. Contact your administrator.",
         )
 
-    _failed_login_attempts.pop(ip_key, None)
     user.last_login_at = datetime.now(timezone.utc)
     record_audit(
         db,
