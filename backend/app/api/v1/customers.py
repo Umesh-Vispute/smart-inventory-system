@@ -167,17 +167,19 @@ def update_customer(
     if payload.name is not None:
         customer.name = payload.name.strip()
         changes["name"] = customer.name
-    if payload.phone is not None:
-        customer.phone = payload.phone.strip() or None
+    if "phone" in payload.model_fields_set:
+        customer.phone = (payload.phone.strip() or None) if payload.phone else None
         changes["phone"] = customer.phone
-    if payload.email is not None:
-        customer.email = payload.email.strip().lower()
+    if "email" in payload.model_fields_set:
+        customer.email = payload.email.strip().lower() if payload.email else None
         changes["email"] = customer.email
-    if payload.billing_address is not None:
-        customer.billing_address = payload.billing_address.strip() or None
+    if "billing_address" in payload.model_fields_set:
+        customer.billing_address = (
+            (payload.billing_address.strip() or None) if payload.billing_address else None
+        )
         changes["billing_address"] = customer.billing_address
-    if payload.gstin is not None:
-        customer.gstin = payload.gstin.strip().upper() or None
+    if "gstin" in payload.model_fields_set:
+        customer.gstin = (payload.gstin.strip().upper() or None) if payload.gstin else None
         changes["gstin"] = customer.gstin
     if payload.is_active is not None:
         customer.is_active = payload.is_active

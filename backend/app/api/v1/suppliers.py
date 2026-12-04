@@ -170,20 +170,22 @@ def update_supplier(
     if payload.name is not None:
         supplier.name = payload.name.strip()
         changes["name"] = supplier.name
-    if payload.contact_person is not None:
-        supplier.contact_person = payload.contact_person.strip() or None
+    if "contact_person" in payload.model_fields_set:
+        supplier.contact_person = (
+            (payload.contact_person.strip() or None) if payload.contact_person else None
+        )
         changes["contact_person"] = supplier.contact_person
-    if payload.phone is not None:
-        supplier.phone = payload.phone.strip() or None
+    if "phone" in payload.model_fields_set:
+        supplier.phone = (payload.phone.strip() or None) if payload.phone else None
         changes["phone"] = supplier.phone
-    if payload.email is not None:
-        supplier.email = payload.email.strip().lower()
+    if "email" in payload.model_fields_set:
+        supplier.email = payload.email.strip().lower() if payload.email else None
         changes["email"] = supplier.email
-    if payload.address is not None:
-        supplier.address = payload.address.strip() or None
+    if "address" in payload.model_fields_set:
+        supplier.address = (payload.address.strip() or None) if payload.address else None
         changes["address"] = supplier.address
-    if payload.gstin is not None:
-        supplier.gstin = payload.gstin.strip().upper() or None
+    if "gstin" in payload.model_fields_set:
+        supplier.gstin = (payload.gstin.strip().upper() or None) if payload.gstin else None
         changes["gstin"] = supplier.gstin
     if payload.is_active is not None:
         supplier.is_active = payload.is_active

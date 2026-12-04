@@ -220,8 +220,8 @@ def update_product(
         product.sku = new_sku
         changes["sku"] = new_sku
 
-    if payload.barcode is not None:
-        new_barcode = payload.barcode.strip() or None
+    if "barcode" in payload.model_fields_set:
+        new_barcode = (payload.barcode.strip() or None) if payload.barcode else None
         if new_barcode:
             dup_b = db.scalar(
                 select(Product).where(Product.barcode == new_barcode, Product.id != product.id)
@@ -249,8 +249,8 @@ def update_product(
     if payload.reorder_level is not None:
         product.reorder_level = payload.reorder_level
         changes["reorder_level"] = str(payload.reorder_level)
-    if payload.description is not None:
-        product.description = payload.description.strip() or None
+    if "description" in payload.model_fields_set:
+        product.description = (payload.description.strip() or None) if payload.description else None
         changes["description"] = product.description
     if payload.is_active is not None:
         product.is_active = payload.is_active

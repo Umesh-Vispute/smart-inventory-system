@@ -254,15 +254,16 @@ def test_categories_products_unique_sku_and_inventory_balance(
     )
     assert dup_sku.status_code == 409
 
-    # Update & deactivate product
+    # Update, clear optional barcode, & deactivate product
     patched = client.patch(
         f"/api/v1/products/{prod['id']}",
         headers=admin_headers,
-        json={"selling_price": "84.99", "is_active": False},
+        json={"selling_price": "84.99", "barcode": None, "is_active": False},
     )
     assert patched.status_code == 200
     assert patched.json()["is_active"] is False
     assert patched.json()["selling_price"] == "84.99"
+    assert patched.json()["barcode"] is None
 
 
 def test_suppliers_and_customers_crud_with_details(

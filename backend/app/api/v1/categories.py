@@ -121,8 +121,10 @@ def update_category(
         cat.name = new_name
         changes["name"] = new_name
 
-    if payload.description is not None:
-        cat.description = payload.description.strip() or None
+    if "description" in payload.model_fields_set:
+        cat.description = payload.description.strip() if payload.description else None
+        if cat.description == "":
+            cat.description = None
         changes["description"] = cat.description
 
     if payload.is_active is not None:
