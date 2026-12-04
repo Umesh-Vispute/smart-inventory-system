@@ -101,9 +101,12 @@ def update_user(
         changes["role"] = role.name
     if payload.is_active is not None:
         user.is_active = payload.is_active
+        if not user.is_active:
+            user.token_version += 1
         changes["is_active"] = user.is_active
     if payload.password is not None:
         user.password_hash = hash_password(payload.password)
+        user.token_version += 1
         changes["password_reset"] = True
 
     if changes:

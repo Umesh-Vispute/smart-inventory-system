@@ -1,14 +1,17 @@
+import time
 import uuid
+from collections import defaultdict
 from datetime import datetime, timezone
 
 import jwt
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.deps import get_current_user
+from app.core.deps import bearer_scheme, get_current_user
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -18,11 +21,34 @@ from app.core.security import (
 )
 from app.models.identity import User
 from app.schemas.auth import LoginRequest, ProfileUpdateRequest, TokenResponse, UserRead
-from app.services.audit import record_audit
+from app.services.audit import get_client_ip, record_audit
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 REFRESH_COOKIE_NAME = "smartstock_refresh_token"
+LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = 300
+_failed_login_attempts: dict[str, list[float]] = defaultdict(list)
+
+
+def reset_login_rate_limiter() -> None:
+    _failed_login_attempts.clear()
+
+
+def _check_login_rate_limit(key: str) -> None:
+    now = time.monotonic()
+    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    recent = [ts for ts in _failed_login_attempts[key] if ts > cutoff]
+    _failed_login_attempts[key] = recent
+    if len(recent) >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed sign-in attempts. Please try again in a few minutes.",
+        )
+
+
+def _record_failed_login(key: str) -> None:
+    _failed_login_attempts[key].append(time.monotonic())
 
 
 def _to_user_read(user: User) -> UserRead:
@@ -58,6 +84,10 @@ def login(
     db: Session = Depends(get_db),
 ) -> TokenResponse:
     normalized_email = payload.email.strip().lower()
+    client_ip = get_client_ip(request) or "unknown"
+    rate_key = f"{client_ip}:{normalized_email}"
+    _check_login_rate_limit(rate_key)
+
     user = db.scalar(
         select(User)
         .options(joinedload(User.role))
@@ -65,6 +95,7 @@ def login(
     )
 
     if user is None or not verify_password(payload.password, user.password_hash):
+        _record_failed_login(rate_key)
         record_audit(
             db,
             actor_id=user.id if user else None,
@@ -86,6 +117,7 @@ def login(
             detail="Account is deactivated. Contact your administrator.",
         )
 
+    _failed_login_attempts.pop(rate_key, None)
     user.last_login_at = datetime.now(timezone.utc)
     record_audit(
         db,
@@ -98,8 +130,8 @@ def login(
     db.commit()
     db.refresh(user)
 
-    access_token = create_access_token(str(user.id), user.role.name)
-    refresh_token = create_refresh_token(str(user.id))
+    access_token = create_access_token(str(user.id), user.role.name, user.token_version)
+    refresh_token = create_refresh_token(str(user.id), user.token_version)
     _set_refresh_cookie(response, refresh_token)
 
     return TokenResponse(access_token=access_token, user=_to_user_read(user))
@@ -137,14 +169,18 @@ def refresh(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
 
     user = db.scalar(select(User).options(joinedload(User.role)).where(User.id == user_id))
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or payload.get("tv") != user.token_version:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User account is inactive or unavailable",
+            detail="Session has been revoked or account is inactive",
         )
 
-    new_access = create_access_token(str(user.id), user.role.name)
-    new_refresh = create_refresh_token(str(user.id))
+    user.token_version += 1
+    db.commit()
+    db.refresh(user)
+
+    new_access = create_access_token(str(user.id), user.role.name, user.token_version)
+    new_refresh = create_refresh_token(str(user.id), user.token_version)
     _set_refresh_cookie(response, new_refresh)
     return TokenResponse(access_token=new_access, user=_to_user_read(user))
 
@@ -153,7 +189,8 @@ def refresh(
 def logout(
     request: Request,
     response: Response,
-    current_user: User = Depends(get_current_user),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
     db: Session = Depends(get_db),
 ) -> None:
     settings = get_settings()
@@ -161,15 +198,32 @@ def logout(
         key=REFRESH_COOKIE_NAME,
         path=f"{settings.api_v1_prefix}/auth",
     )
-    record_audit(
-        db,
-        actor_id=current_user.id,
-        action="LOGOUT",
-        entity_type="USER",
-        entity_id=current_user.id,
-        request=request,
-    )
-    db.commit()
+
+    # Resolve user from either access token or refresh cookie so logout works even if access token expired.
+    actor: User | None = None
+    for raw_token in (credentials.credentials if credentials else None, refresh_token):
+        if not raw_token:
+            continue
+        try:
+            payload = decode_token(raw_token)
+            uid = uuid.UUID(str(payload.get("sub")))
+            actor = db.get(User, uid)
+            if actor is not None:
+                break
+        except (jwt.PyJWTError, ValueError):
+            continue
+
+    if actor is not None:
+        actor.token_version += 1
+        record_audit(
+            db,
+            actor_id=actor.id,
+            action="LOGOUT",
+            entity_type="USER",
+            entity_id=actor.id,
+            request=request,
+        )
+        db.commit()
 
 
 @router.get("/me", response_model=UserRead)
@@ -181,10 +235,12 @@ def get_me(current_user: User = Depends(get_current_user)) -> UserRead:
 def update_me(
     payload: ProfileUpdateRequest,
     request: Request,
+    response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> UserRead:
     changed_fields: list[str] = []
+    password_changed = False
     if payload.full_name is not None:
         current_user.full_name = payload.full_name.strip()
         changed_fields.append("full_name")
@@ -198,6 +254,8 @@ def update_me(
                 detail="Current password is incorrect",
             )
         current_user.password_hash = hash_password(payload.new_password)
+        current_user.token_version += 1
+        password_changed = True
         changed_fields.append("password")
 
     if changed_fields:
@@ -212,5 +270,9 @@ def update_me(
         )
         db.commit()
         db.refresh(current_user)
+        if password_changed:
+            _set_refresh_cookie(
+                response, create_refresh_token(str(current_user.id), current_user.token_version)
+            )
 
     return _to_user_read(current_user)

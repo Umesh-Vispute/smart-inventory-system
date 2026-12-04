@@ -1,9 +1,17 @@
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.api.v1.auth import REFRESH_COOKIE_NAME, reset_login_rate_limiter
+from app.core.config import Settings
 from app.models.inventory import AuditLog, InventoryBalance
 from app.seeds.bootstrap import seed_roles_and_admin
+
+
+@pytest.fixture(autouse=True)
+def _clear_rate_limiter() -> None:
+    reset_login_rate_limiter()
 
 
 def _login(client: TestClient, email: str, password: str) -> dict[str, str]:
@@ -38,10 +46,20 @@ def test_auth_login_refresh_profile_and_logout(client: TestClient, db_session: S
     assert me.status_code == 200
     assert me.json()["email"] == "admin@smartstock.app"
 
-    # /auth/refresh rotates token using cookie
+    # /auth/refresh rotates token using cookie and revokes the old refresh token
+    old_refresh_cookie = client.cookies.get(REFRESH_COOKIE_NAME)
+    assert old_refresh_cookie
     refreshed = client.post("/api/v1/auth/refresh")
     assert refreshed.status_code == 200
     assert refreshed.json()["access_token"]
+    headers = {"Authorization": f"Bearer {refreshed.json()['access_token']}"}
+
+    # Reusing the previous refresh token is rejected
+    stale_refresh = client.post(
+        "/api/v1/auth/refresh",
+        cookies={REFRESH_COOKIE_NAME: old_refresh_cookie},
+    )
+    assert stale_refresh.status_code == 401
 
     # Update profile name & password
     upd = client.patch(
@@ -56,13 +74,58 @@ def test_auth_login_refresh_profile_and_logout(client: TestClient, db_session: S
     assert upd.status_code == 200
     assert upd.json()["full_name"] == "Umesh Admin"
 
-    # Logout clears refresh cookie
-    out = client.post("/api/v1/auth/logout", headers=headers)
+    # Logout works even without a valid Bearer token (e.g. expired access token) and revokes refresh token
+    pre_logout_cookie = client.cookies.get(REFRESH_COOKIE_NAME)
+    assert pre_logout_cookie
+    out = client.post("/api/v1/auth/logout")
     assert out.status_code == 204
+    assert (
+        client.post(
+            "/api/v1/auth/refresh",
+            cookies={REFRESH_COOKIE_NAME: pre_logout_cookie},
+        ).status_code
+        == 401
+    )
 
     # Audit logs recorded
     audit_count = db_session.scalar(select(func.count(AuditLog.id))) or 0
     assert audit_count >= 3
+
+
+def test_security_hardening_secret_rate_limit_and_ip(
+    client: TestClient, db_session: Session
+) -> None:
+    seed_roles_and_admin(db_session)
+
+    # Production refuses default fallback secret key
+    with pytest.raises(ValueError, match="SECRET_KEY"):
+        Settings(app_env="production")
+
+    # Spoofed X-Forwarded-For is ignored when trust_proxy_headers is False
+    bad = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@smartstock.app", "password": "wrong-password"},
+        headers={"X-Forwarded-For": "203.0.113.99"},
+    )
+    assert bad.status_code == 401
+    last_audit = db_session.scalar(
+        select(AuditLog).where(AuditLog.action == "LOGIN_FAILED").order_by(AuditLog.created_at.desc())
+    )
+    assert last_audit is not None
+    assert last_audit.ip_address != "203.0.113.99"
+
+    # Repeated failed logins hit rate limit (429)
+    for _ in range(9):
+        r = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@smartstock.app", "password": "wrong-password"},
+        )
+        assert r.status_code == 401
+    limited = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@smartstock.app", "password": "wrong-password"},
+    )
+    assert limited.status_code == 429
 
 
 def test_rbac_user_management_and_staff_restrictions(

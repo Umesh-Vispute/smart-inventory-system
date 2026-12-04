@@ -40,22 +40,23 @@ def create_token(
     return jwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
 
 
-def create_access_token(user_id: str, role: str) -> str:
+def create_access_token(user_id: str, role: str, token_version: int = 0) -> str:
     settings = get_settings()
     return create_token(
         subject=user_id,
         token_type="access",
         expires_delta=timedelta(minutes=settings.access_token_expire_minutes),
-        extra_claims={"role": role},
+        extra_claims={"role": role, "tv": token_version},
     )
 
 
-def create_refresh_token(user_id: str) -> str:
+def create_refresh_token(user_id: str, token_version: int = 0) -> str:
     settings = get_settings()
     return create_token(
         subject=user_id,
         token_type="refresh",
         expires_delta=timedelta(days=settings.refresh_token_expire_days),
+        extra_claims={"tv": token_version},
     )
 
 
